@@ -13,6 +13,7 @@ Testing aids: CWDEMO_ROOT=<dir> prefixes every path, CWDEMO_NOOP_SYSTEM=1 skips
 systemctl, firewall-cmd, useradd, openssl and other system commands.
 """
 import argparse
+import calendar
 import fcntl
 import ipaddress
 import json
@@ -341,7 +342,8 @@ def cert_status(c):
     else:
         out = run(["openssl", "x509", "-noout", "-enddate", "-in", crt]).strip()
         # notAfter=Dec  4 10:00:00 2026 GMT
-        not_after = int(time.mktime(time.strptime(out.split("=", 1)[1].replace("  ", " "), "%b %d %H:%M:%S %Y GMT")))
+        # openssl prints the expiry in GMT: convert with timegm (mktime would apply the server's local time zone)
+        not_after = int(calendar.timegm(time.strptime(out.split("=", 1)[1].replace("  ", " "), "%b %d %H:%M:%S %Y GMT")))
     days = round((not_after - time.time()) / 86400.0, 1)
     return {"present": True, "cn": c["https_cn"], "not_after_epoch": not_after, "days_left": days,
             "expiring": days <= 30, "service_active": service_active("cwdemo-https.service")}
