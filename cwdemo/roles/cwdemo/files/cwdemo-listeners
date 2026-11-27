@@ -1,14 +1,39 @@
 #!/usr/bin/python3
-"""All demo listeners in one small process (firewall use case). Serves the same page on every port
-in the configured range, so one service replaces eleven. Python standard library only."""
+"""All demo listeners in one small process (firewall use case), bound to the private address only.
+
+firewall_mode "allowlist" (host firewall off): a port answers a client only when /etc/cwdemo/fw-allow.json
+allows that client's address for that port; otherwise the connection is dropped, as a firewall would.
+firewall_mode "firewalld": firewalld does the filtering and every connection that arrives is answered.
+Python 3.6+ standard library only."""
 import http.server
+import ipaddress
 import json
 import threading
 
 with open("/etc/cwdemo/cwdemo.json") as f:
-    first, last = json.load(f).get("listener_ports", [9000, 9010])
-
+    CONF = json.load(f)
+FIRST, LAST = CONF.get("listener_ports", [9000, 9010])
+BIND = CONF.get("bind_address", "127.0.0.1")
+MODE = CONF.get("firewall_mode", "allowlist")
+ALLOW_FILE = "/etc/cwdemo/fw-allow.json"
 PAGE = b"<html><body><h1>cwdemo listener</h1><p>Reached through the firewall rule.</p></body></html>\n"
+
+
+def allowed(port, client_ip):
+    if MODE != "allowlist":
+        return True
+    try:
+        with open(ALLOW_FILE) as f:
+            rules = json.load(f).get(str(port), [])
+        ip = ipaddress.ip_address(client_ip)
+        return any(ip in ipaddress.ip_network(src, strict=False) for src in rules)
+    except (OSError, ValueError):
+        return False
+
+
+class Server(http.server.HTTPServer):
+    def verify_request(self, request, client_address):
+        return allowed(self.server_address[1], client_address[0])
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -23,7 +48,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-servers = [http.server.HTTPServer(("0.0.0.0", port), Handler) for port in range(first, last + 1)]
+servers = [Server((BIND, port), Handler) for port in range(FIRST, LAST + 1)]
 for s in servers[1:]:
     threading.Thread(target=s.serve_forever, daemon=True).start()
 servers[0].serve_forever()

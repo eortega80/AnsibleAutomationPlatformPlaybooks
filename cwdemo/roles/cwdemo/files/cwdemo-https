@@ -35,10 +35,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     with open(CONF) as f:
-        port = int(json.load(f).get("https_port", 8443))
+        conf = json.load(f)
+    port = int(conf.get("https_port", 8443))
+    bind = conf.get("bind_address", "127.0.0.1")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CRT, KEY)
-    httpd = http.server.HTTPServer(("0.0.0.0", port), Handler)
+    httpd = http.server.HTTPServer((bind, port), Handler)
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     httpd.serve_forever()
 

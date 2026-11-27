@@ -7,7 +7,9 @@ cwdemo_min_free_mb: 1024            # free space required on /var/lib after the 
 cwdemo_min_avail_mem_mb: 300        # available memory required
 
 # --- DNS: dnsmasq answers for demo.lab only, on this address ---
-cwdemo_dns_listen: "{{ ansible_default_ipv4.address }}"
+# Services bind to this address only. AAP's ansible_host is the private IP; never the public interface.
+cwdemo_dns_listen: "{{ ansible_host | default(ansible_default_ipv4.address) }}"
+cwdemo_bind_address: "{{ cwdemo_dns_listen }}"
 cwdemo_dns_zone: demo.lab
 cwdemo_dns_pool: 10.99.0.0/24       # fake addresses for the DNS use case; never routed
 

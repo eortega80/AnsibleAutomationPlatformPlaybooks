@@ -64,9 +64,12 @@
   changed_when: false
   failed_when: false
 
-- name: Decide whether the firewall use case is available
+- name: Decide how the firewall use case works on this host
   ansible.builtin.set_fact:
     cwdemo_firewall_enabled: "{{ firewalld_state.stdout == 'active' and (cwdemo_fw_sources | length > 0) }}"
+    # firewalld = rich rules in a dedicated zone; allowlist = the demo listeners enforce the rules themselves
+    # (used when firewalld is not running: the host firewall is never touched)
+    cwdemo_firewall_mode: "{{ 'firewalld' if (firewalld_state.stdout == 'active' and (cwdemo_fw_sources | length > 0)) else 'allowlist' }}"
 
 - name: Preflight report
   ansible.builtin.debug:
@@ -74,7 +77,8 @@
       - "host: {{ inventory_hostname }} ({{ ansible_default_ipv4.address }}), {{ ansible_distribution }} {{ ansible_distribution_version }}"
       - "capacity: {{ capacity.stdout_lines | join(', ') }}"
       - "dnsmasq: {{ 'already installed' if dnsmasq_rpm.rc == 0 else 'would be installed; dnf dry run lists: ' ~ (dnf_dryrun.stdout_lines | select('search', '^ [a-z]') | list | join('; ')) }}"
-      - "firewalld: {{ firewalld_state.stdout }} -> firewall use case {{ 'available' if cwdemo_firewall_enabled | bool else 'NOT available (firewalld not running or no sources set); nothing will be started' }}"
+      - "firewalld: {{ firewalld_state.stdout }} (never started) -> firewall use case mode: {{ cwdemo_firewall_mode }}"
+      - "services bind to: {{ cwdemo_bind_address }} only"
       - "mode: {{ 'PREFLIGHT ONLY - nothing changed' if cwdemo_preflight_only | bool else 'install' }}"
 
 - name: End here in preflight mode
@@ -151,6 +155,8 @@
       dns_baseline: "{{ {'ns1.' ~ cwdemo_dns_zone: cwdemo_dns_listen, cwdemo_https_cn: cwdemo_dns_listen} }}"
       environments: [dev, test, prod]
       firewall_enabled: "{{ cwdemo_firewall_enabled | bool }}"
+      firewall_mode: "{{ cwdemo_firewall_mode }}"
+      bind_address: "{{ cwdemo_bind_address }}"
       fw_zone: "{{ cwdemo_fw_zone }}"
       listener_ports: "{{ cwdemo_listener_ports }}"
       https_port: "{{ cwdemo_https_port }}"
