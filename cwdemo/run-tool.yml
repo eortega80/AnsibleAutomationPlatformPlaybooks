@@ -1,0 +1,32 @@
+# AAP job template "cwdemo - run tool": the one template Concert Workflows launches for every step
+# on the server. Extra variables (prompt on launch):
+#   cw_run_id    the workflow run ID, e.g. "cwdemo-20261201-093012-dns-k3f9"
+#   cwdemo_argv  the command as a list, e.g. ["dns", "add", "--name", "app1", "--env", "dev"]
+# The tool's JSON answer is published as the job artifact "cwdemo_result"
+# (GET /api/controller/v2/jobs/<id>/ -> artifacts.cwdemo_result), even when the command fails.
+- name: Run one cwdemo command for Concert Workflows
+  hosts: cwdemo
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Run cwdemo
+      ansible.builtin.command:
+        argv: "{{ ['/opt/cwdemo/bin/cwdemo', '--run-id', cw_run_id | default('manual')] + (cwdemo_argv | default(['health'])) }}"
+      register: cwdemo
+      changed_when: "'\"existed\": true' not in cwdemo.stdout"
+      failed_when: false
+
+    - name: Publish the result for Concert Workflows
+      ansible.builtin.set_stats:
+        data:
+          cwdemo_result: "{{ cwdemo.stdout | from_json if (cwdemo.stdout | length > 0) else {'ok': false, 'error': cwdemo.stderr} }}"
+        per_host: false
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: "{{ cwdemo.stdout | from_json if (cwdemo.stdout | length > 0) else cwdemo.stderr }}"
+
+    - name: Fail the job when the tool reports a failure
+      ansible.builtin.fail:
+        msg: "{{ (cwdemo.stdout | from_json).error | default(cwdemo.stderr) }}"
+      when: cwdemo.rc != 0

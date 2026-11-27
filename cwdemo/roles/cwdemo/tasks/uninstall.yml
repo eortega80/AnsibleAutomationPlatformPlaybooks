@@ -1,0 +1,77 @@
+# Removes everything the cwdemo role added. Same rules as the bootstrap: never while dnf/rpm runs,
+# never touches packages other than dnsmasq (and only if cwdemo installed it), never the default zone.
+
+- name: Stop if a package manager is running
+  ansible.builtin.shell: pgrep -x -l 'dnf|yum|rpm|dnf-automatic|packagekitd' || true
+  register: pkg_busy
+  changed_when: false
+  failed_when: pkg_busy.stdout | length > 0
+
+- name: Remove just-in-time users and close demo firewall rules (if the tool is present)
+  ansible.builtin.shell: |
+    if [ -x /opt/cwdemo/bin/cwdemo ]; then
+      /opt/cwdemo/bin/cwdemo jit revoke --all || true
+      /opt/cwdemo/bin/cwdemo fw close --all || true
+    fi
+  changed_when: true
+
+- name: Work out the mount unit name
+  ansible.builtin.command: systemd-escape -p --suffix=mount {{ cwdemo_disk_mount }}
+  register: mount_unit
+  changed_when: false
+
+- name: Stop and disable the demo units
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  failed_when: false
+  loop: [cwdemo-dns.service, cwdemo-https.service, cwdemo-listeners.service, "{{ mount_unit.stdout }}"]
+
+- name: Delete the unit files
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: [cwdemo-dns.service, cwdemo-https.service, cwdemo-listeners.service, "{{ mount_unit.stdout }}"]
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Delete the cwdemo firewalld zone (only if firewalld is running and the zone exists)
+  ansible.builtin.shell: |
+    if systemctl is-active --quiet firewalld && firewall-cmd --permanent --get-zones | tr ' ' '\n' | grep -qx '{{ cwdemo_fw_zone }}'; then
+      firewall-cmd --permanent --delete-zone={{ cwdemo_fw_zone }} && firewall-cmd --reload && echo deleted
+    fi
+  register: zone_del
+  changed_when: "'deleted' in zone_del.stdout"
+
+- name: Delete demo files and the demo filesystem image
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /opt/cwdemo
+    - /etc/cwdemo
+    - /var/lib/cwdemo
+    - /var/lib/cwdemo-disk.img
+    - "{{ cwdemo_disk_mount }}"
+
+- name: Delete the service account
+  ansible.builtin.user:
+    name: cwdemo-svc
+    state: absent
+
+- name: Was dnsmasq installed by cwdemo?
+  ansible.builtin.stat:
+    path: /var/lib/cwdemo-installed-dnsmasq
+  register: marker
+
+- name: Remove dnsmasq again (only if cwdemo installed it)
+  ansible.builtin.command: dnf remove -y dnsmasq
+  when: marker.stat.exists
+
+- name: Delete the marker
+  ansible.builtin.file:
+    path: /var/lib/cwdemo-installed-dnsmasq
+    state: absent

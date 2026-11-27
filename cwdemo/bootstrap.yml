@@ -1,0 +1,8 @@
+# AAP job template "cwdemo - bootstrap" (inventory cwdemo-inventory, group cwdemo).
+# Extra variable cwdemo_preflight_only=true runs every check and changes nothing.
+- name: Prepare the Concert Workflows demo services (cwdemo)
+  hosts: cwdemo
+  become: true
+  gather_facts: true
+  roles:
+    - role: cwdemo

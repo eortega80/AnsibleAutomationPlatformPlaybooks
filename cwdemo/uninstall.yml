@@ -1,0 +1,10 @@
+# AAP job template "cwdemo - uninstall": removes everything the bootstrap added.
+- name: Remove the Concert Workflows demo services (cwdemo)
+  hosts: cwdemo
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Uninstall
+      ansible.builtin.include_role:
+        name: cwdemo
+        tasks_from: uninstall

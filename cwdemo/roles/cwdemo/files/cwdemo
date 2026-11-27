@@ -1,0 +1,653 @@
+#!/usr/bin/python3
+"""cwdemo: demo operations on the lab RHEL VM, called by Concert Workflows.
+
+Rules every command follows:
+  * prints exactly one JSON object on stdout; exit code 0 = ok, 1 = failed
+  * idempotent: running it twice gives the same end state ("existed": true)
+  * --run-id tags what a run creates, so `cwdemo rollback --run-id X` can undo it
+  * only touches demo objects: zone demo.lab, firewalld zone cwdemo, /cwdemo,
+    users named cwdemo-jit-*, the HTTPS service on the demo port
+
+Python 3.6+ standard library only (RHEL 8 platform-python and RHEL 9 python3).
+Testing aids: CWDEMO_ROOT=<dir> prefixes every path, CWDEMO_NOOP_SYSTEM=1 skips
+systemctl, firewall-cmd, useradd, openssl and other system commands.
+"""
+import argparse
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+ROOT = os.environ.get("CWDEMO_ROOT", "")
+NOOP = os.environ.get("CWDEMO_NOOP_SYSTEM") == "1"
+
+
+def p(path):
+    return ROOT + path
+
+
+DEFAULTS = {
+    "dns_zone": "demo.lab",
+    "dns_listen": "127.0.0.1",
+    "dns_pool": "10.99.0.0/24",
+    "dns_baseline": {"ns1.demo.lab": "127.0.0.1", "rhel-cwdemo.demo.lab": "127.0.0.1"},
+    "environments": ["dev", "test", "prod"],
+    "fw_zone": "cwdemo",
+    "firewall_enabled": True,
+    "listener_ports": [9000, 9010],
+    "https_port": 8443,
+    "https_cn": "rhel-cwdemo.demo.lab",
+    "disk_mount": "/cwdemo",
+    "jit_prefix": "cwdemo-jit-",
+    "jit_max_minutes": 480,
+}
+CONF_FILE = p("/etc/cwdemo/cwdemo.json")
+HOSTS_FILE = p("/etc/cwdemo/dns/demo.lab.hosts")
+TLS_DIR = p("/etc/cwdemo/tls")
+STATE_DIR = p("/var/lib/cwdemo")
+RUNS_DIR = STATE_DIR + "/runs"
+JIT_DIR = STATE_DIR + "/jit"
+FW_STATE = STATE_DIR + "/fw.json"
+LOCK_FILE = STATE_DIR + "/.lock"
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,20}$")
+JIT_USER_RE = re.compile(r"^[a-z][a-z0-9]{1,15}$")
+
+
+# ---------- helpers ----------
+class Fail(Exception):
+    pass
+
+
+def emit(ok, **data):
+    data = dict(data)
+    data["ok"] = ok
+    print(json.dumps(data, indent=None, sort_keys=True))
+    sys.exit(0 if ok else 1)
+
+
+def conf():
+    c = dict(DEFAULTS)
+    if os.path.exists(CONF_FILE):
+        with open(CONF_FILE) as f:
+            c.update(json.load(f))
+    return c
+
+
+def run(cmd, check=True):
+    """Run a system command; returns stdout. Skipped (returns '') when NOOP."""
+    if NOOP:
+        return ""
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    if check and r.returncode != 0:
+        raise Fail("command failed: %s: %s" % (" ".join(cmd), (r.stderr or r.stdout).strip()))
+    return r.stdout
+
+
+def ensure_dirs():
+    for d in (STATE_DIR, RUNS_DIR, JIT_DIR, os.path.dirname(HOSTS_FILE), TLS_DIR):
+        os.makedirs(d, exist_ok=True)
+
+
+class Lock(object):
+    def __enter__(self):
+        ensure_dirs()
+        self.f = open(LOCK_FILE, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def write_atomic(path, text, mode=0o644):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.rename(tmp, path)
+
+
+def check_run_id(run_id):
+    if not RUN_ID_RE.match(run_id):
+        raise Fail("invalid run id: %r" % run_id)
+    return run_id
+
+
+def journal(run_id, action, **data):
+    if run_id == "manual":
+        return
+    entry = {"ts": int(time.time()), "action": action}
+    entry.update(data)
+    with open(os.path.join(RUNS_DIR, run_id + ".jsonl"), "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def load_json(path, default):
+    if not os.path.exists(path):
+        return default
+    with open(path) as f:
+        return json.load(f)
+
+
+def port_open(host, port, timeout=2.0):
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def service_active(unit):
+    if NOOP:
+        return True
+    r = subprocess.run(["systemctl", "is-active", "--quiet", unit])
+    return r.returncode == 0
+
+
+# ---------- DNS (dnsmasq addn-hosts file) ----------
+def dns_load():
+    recs = []
+    if not os.path.exists(HOSTS_FILE):
+        return recs
+    with open(HOSTS_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            body, _, tag = line.partition("#")
+            parts = body.split()
+            run_id = tag.strip()[4:] if tag.strip().startswith("run=") else ""
+            recs.append({"ip": parts[0], "fqdn": parts[1], "run_id": run_id})
+    return recs
+
+
+def dns_save(recs, c):
+    lines = ["# cwdemo zone %s - managed by /opt/cwdemo/bin/cwdemo, do not edit" % c["dns_zone"]]
+    for fqdn, ip in sorted(c["dns_baseline"].items()):
+        lines.append("%s %s # run=baseline" % (ip, fqdn))
+    for r in recs:
+        if r["fqdn"] in c["dns_baseline"]:
+            continue
+        lines.append("%s %s # run=%s" % (r["ip"], r["fqdn"], r["run_id"]))
+    write_atomic(HOSTS_FILE, "\n".join(lines) + "\n")
+    run(["systemctl", "reload", "cwdemo-dns.service"])
+
+
+def dns_add(a, c):
+    if not NAME_RE.match(a.name):
+        raise Fail("name %r breaks the naming standard ^[a-z][a-z0-9-]{2,20}$" % a.name)
+    if a.env not in c["environments"]:
+        raise Fail("environment must be one of %s" % ", ".join(c["environments"]))
+    fqdn = "%s-%s.%s" % (a.name, a.env, c["dns_zone"])
+    recs = dns_load()
+    for r in recs:
+        if r["fqdn"] == fqdn:
+            return {"fqdn": fqdn, "ip": r["ip"], "existed": True, "owner_run_id": r["run_id"]}
+    if a.ip:
+        ip = str(ipaddress.ip_address(a.ip))
+    else:
+        used = set(r["ip"] for r in recs)
+        pool = ipaddress.ip_network(c["dns_pool"])
+        ip = next((str(h) for h in list(pool.hosts())[9:] if str(h) not in used), None)
+        if ip is None:
+            raise Fail("IP pool %s is exhausted" % c["dns_pool"])
+    recs.append({"ip": ip, "fqdn": fqdn, "run_id": a.run_id})
+    dns_save(recs, c)
+    journal(a.run_id, "dns_add", fqdn=fqdn)
+    return {"fqdn": fqdn, "ip": ip, "existed": False}
+
+
+def dns_remove_fqdn(fqdn, c):
+    if fqdn in c["dns_baseline"]:
+        raise Fail("%s is a baseline record and cannot be removed" % fqdn)
+    recs = dns_load()
+    keep = [r for r in recs if r["fqdn"] != fqdn]
+    if len(keep) == len(recs):
+        return False
+    dns_save(keep, c)
+    return True
+
+
+def dns_query(name, server, port=53, timeout=2.0):
+    """Minimal DNS A-record query (no external libraries)."""
+    qid = os.getpid() & 0xFFFF
+    q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    for label in name.rstrip(".").split("."):
+        q += struct.pack("B", len(label)) + label.encode()
+    q += b"\x00" + struct.pack(">HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (server, port))
+        data, _ = s.recvfrom(512)
+    finally:
+        s.close()
+    _, flags, qd, an, _, _ = struct.unpack(">HHHHHH", data[:12])
+    if flags & 0x000F:
+        return []
+    i = 12
+    for _ in range(qd):
+        while data[i] != 0:
+            i += data[i] + 1
+        i += 5
+    ips = []
+    for _ in range(an):
+        if data[i] & 0xC0 == 0xC0:
+            i += 2
+        else:
+            while data[i] != 0:
+                i += data[i] + 1
+            i += 1
+        rtype, _, _, rdlen = struct.unpack(">HHIH", data[i:i + 10])
+        i += 10
+        if rtype == 1 and rdlen == 4:
+            ips.append(socket.inet_ntoa(data[i:i + 4]))
+        i += rdlen
+    return ips
+
+
+# ---------- firewall (rich rules in the cwdemo zone) ----------
+def fw_rule(port, source):
+    return 'rule family="ipv4" source address="%s" port port="%d" protocol="tcp" accept' % (source, port)
+
+
+def fw_validate(port, source, c):
+    lo, hi = c["listener_ports"]
+    if not lo <= port <= hi:
+        raise Fail("policy: port %d is outside the demo range %d-%d" % (port, lo, hi))
+    net = ipaddress.ip_network(source, strict=False)
+    if net.prefixlen < 16:
+        raise Fail("policy: source %s is too broad (any-any and /0 to /15 are rejected)" % source)
+    return str(net)
+
+
+FW_OFF = "firewalld is not running on this server, so the firewall use case is unavailable here (by design the demo never starts firewalld)"
+
+
+def fw_open(a, c):
+    if not c.get("firewall_enabled", True):
+        raise Fail(FW_OFF)
+    source = fw_validate(a.port, a.source, c)
+    rule = fw_rule(a.port, source)
+    state = load_json(FW_STATE, {})
+    if rule in state:
+        return {"rule": rule, "existed": True, "owner_run_id": state[rule]}
+    run(["firewall-cmd", "--zone=" + c["fw_zone"], "--add-rich-rule=" + rule])
+    run(["firewall-cmd", "--permanent", "--zone=" + c["fw_zone"], "--add-rich-rule=" + rule])
+    state[rule] = a.run_id
+    write_atomic(FW_STATE, json.dumps(state, indent=1))
+    journal(a.run_id, "fw_open", rule=rule)
+    return {"rule": rule, "existed": False}
+
+
+def fw_close_rule(rule, c):
+    state = load_json(FW_STATE, {})
+    if c.get("firewall_enabled", True):
+        run(["firewall-cmd", "--zone=" + c["fw_zone"], "--remove-rich-rule=" + rule], check=False)
+        run(["firewall-cmd", "--permanent", "--zone=" + c["fw_zone"], "--remove-rich-rule=" + rule], check=False)
+    existed = state.pop(rule, None) is not None
+    write_atomic(FW_STATE, json.dumps(state, indent=1))
+    return existed
+
+
+def fw_close_all(c):
+    rules = set(load_json(FW_STATE, {}).keys())
+    if not c.get("firewall_enabled", True):
+        for r in sorted(rules):
+            fw_close_rule(r, c)
+        return sorted(rules)
+    live = run(["firewall-cmd", "--permanent", "--zone=" + c["fw_zone"], "--list-rich-rules"], check=False)
+    rules.update(l.strip() for l in live.splitlines() if l.strip())
+    for r in sorted(rules):
+        fw_close_rule(r, c)
+    return sorted(rules)
+
+
+# ---------- certificate for the HTTPS service ----------
+def cert_status(c):
+    crt = os.path.join(TLS_DIR, "server.crt")
+    if not os.path.exists(crt):
+        return {"present": False}
+    if NOOP:
+        meta = load_json(crt + ".meta", {})
+        not_after = meta.get("not_after", 0)
+    else:
+        out = run(["openssl", "x509", "-noout", "-enddate", "-in", crt]).strip()
+        # notAfter=Dec  4 10:00:00 2026 GMT
+        not_after = int(time.mktime(time.strptime(out.split("=", 1)[1].replace("  ", " "), "%b %d %H:%M:%S %Y GMT")))
+    days = round((not_after - time.time()) / 86400.0, 1)
+    return {"present": True, "cn": c["https_cn"], "not_after_epoch": not_after, "days_left": days,
+            "expiring": days <= 30, "service_active": service_active("cwdemo-https.service")}
+
+
+def cert_issue(days, run_id, c):
+    crt, key = os.path.join(TLS_DIR, "server.crt"), os.path.join(TLS_DIR, "server.key")
+    backup = None
+    if run_id != "manual" and os.path.exists(crt):
+        backup = os.path.join(RUNS_DIR, run_id + ".certbak")
+        os.makedirs(backup, exist_ok=True)
+        shutil.copy2(crt, backup)
+        shutil.copy2(key, backup)
+    tmpc, tmpk = crt + ".new", key + ".new"
+    if NOOP:
+        open(tmpc, "w").write("dummy cert\n")
+        open(tmpk, "w").write("dummy key\n")
+        write_atomic(crt + ".meta", json.dumps({"not_after": int(time.time() + days * 86400)}))
+    else:
+        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", str(days),
+             "-subj", "/CN=" + c["https_cn"], "-addext", "subjectAltName=DNS:" + c["https_cn"],
+             "-keyout", tmpk, "-out", tmpc])
+        shutil.chown(tmpk, group="cwdemo-svc")
+        os.chmod(tmpk, 0o640)
+    os.rename(tmpc, crt)
+    os.rename(tmpk, key)
+    run(["systemctl", "restart", "cwdemo-https.service"])
+    if backup:
+        journal(run_id, "cert_issue", backup=backup)
+    return cert_status(c)
+
+
+def cert_restore(backup, c):
+    for f in ("server.crt", "server.key"):
+        shutil.copy2(os.path.join(backup, f), os.path.join(TLS_DIR, f))
+    run(["systemctl", "restart", "cwdemo-https.service"])
+
+
+# ---------- disk (/cwdemo loopback filesystem) ----------
+def disk_status(c):
+    m = p(c["disk_mount"])
+    st = os.statvfs(m)
+    total = st.f_blocks * st.f_frsize
+    free = st.f_bavail * st.f_frsize
+    used_pct = round(100.0 * (total - free) / total, 1) if total else 0.0
+    return {"mount": c["disk_mount"], "total_mb": total // 2**20, "free_mb": free // 2**20, "used_pct": used_pct}
+
+
+def disk_diagnose(c):
+    m = p(c["disk_mount"])
+    sizes = []
+    for dirpath, _, files in os.walk(m):
+        total = sum(os.path.getsize(os.path.join(dirpath, f)) for f in files
+                    if os.path.isfile(os.path.join(dirpath, f)))
+        sizes.append((total, dirpath[len(ROOT):] or "/"))
+    sizes.sort(reverse=True)
+    return {"status": disk_status(c), "largest_dirs": [{"path": d, "mb": s // 2**20} for s, d in sizes[:5]]}
+
+
+def disk_clean(c):
+    tmp = p(c["disk_mount"]) + "/tmp"
+    before = disk_status(c)
+    removed = 0
+    if os.path.isdir(tmp):
+        for f in os.listdir(tmp):
+            fp = os.path.join(tmp, f)
+            if os.path.isfile(fp):
+                os.remove(fp)
+                removed += 1
+    return {"before": before, "after": disk_status(c), "files_removed": removed}
+
+
+def disk_seed(pct, c):
+    tmp = p(c["disk_mount"]) + "/tmp"
+    os.makedirs(tmp, exist_ok=True)
+    chunk = 8 * 2**20
+    n = len(os.listdir(tmp))
+    while disk_status(c)["used_pct"] < pct:
+        fp = os.path.join(tmp, "cwdemo-fill-%03d.bin" % n)
+        with open(fp, "wb") as f:
+            os.posix_fallocate(f.fileno(), 0, chunk)
+        n += 1
+        if n > 4000:
+            raise Fail("disk seed did not converge")
+    return disk_status(c)
+
+
+# ---------- just-in-time access (local users cwdemo-jit-*) ----------
+def jit_user(name, c):
+    if not JIT_USER_RE.match(name):
+        raise Fail("user must match ^[a-z][a-z0-9]{1,15}$")
+    return c["jit_prefix"] + name
+
+
+def jit_grant(a, c):
+    if not 1 <= a.minutes <= c["jit_max_minutes"]:
+        raise Fail("minutes must be 1-%d" % c["jit_max_minutes"])
+    user = jit_user(a.user, c)
+    expires = int(time.time() + a.minutes * 60)
+    sf = os.path.join(JIT_DIR, user + ".json")
+    existed = os.path.exists(sf)
+    if not existed:
+        run(["useradd", "-m", "-c", "cwdemo JIT run=%s" % a.run_id, user])
+        run(["passwd", "-l", user])
+        sudo = p("/etc/sudoers.d/") + user
+        write_atomic(sudo + ".tmp2", "%s ALL=(ALL) ALL\n" % user, 0o440)
+        run(["visudo", "-cf", sudo + ".tmp2"])
+        os.rename(sudo + ".tmp2", sudo)
+        journal(a.run_id, "jit_grant", user=user)
+    run(["chage", "-E", time.strftime("%Y-%m-%d", time.gmtime(expires + 86400)), user])
+    write_atomic(sf, json.dumps({"user": user, "expires_epoch": expires, "run_id": a.run_id,
+                                 "requested_by": a.requested_by}))
+    return {"user": user, "expires_epoch": expires,
+            "expires_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)), "existed": existed}
+
+
+def jit_revoke_user(user, c):
+    if not user.startswith(c["jit_prefix"]):
+        raise Fail("refusing to touch non-demo user %s" % user)
+    sf = os.path.join(JIT_DIR, user + ".json")
+    existed = os.path.exists(sf)
+    run(["userdel", "-r", user], check=False)
+    sudo = p("/etc/sudoers.d/") + user
+    if os.path.exists(sudo):
+        os.remove(sudo)
+    if existed:
+        os.remove(sf)
+    return existed
+
+
+def jit_list():
+    out = []
+    if os.path.isdir(JIT_DIR):
+        for f in sorted(os.listdir(JIT_DIR)):
+            if f.endswith(".json"):
+                out.append(load_json(os.path.join(JIT_DIR, f), {}))
+    return out
+
+
+# ---------- health, reset, rollback ----------
+def health(c):
+    checks = []
+
+    def add(name, ok, **detail):
+        d = {"check": name, "ok": bool(ok)}
+        d.update(detail)
+        checks.append(d)
+
+    add("dns service active", service_active("cwdemo-dns.service"))
+    try:
+        ips = [] if NOOP else dns_query("rhel-cwdemo." + c["dns_zone"], c["dns_listen"])
+        add("dns answers", NOOP or bool(ips), answer=ips)
+    except Exception as e:  # noqa: BLE001 - report, do not crash
+        add("dns answers", False, error=str(e))
+    lo, hi = c["listener_ports"]
+    down = [] if NOOP else [port for port in range(lo, hi + 1) if not port_open("127.0.0.1", port)]
+    add("listeners active", service_active("cwdemo-listeners.service") and not down, down=down)
+    cs = cert_status(c)
+    add("https service active", cs.get("service_active"))
+    add("start state: certificate expiring", cs.get("expiring"), days_left=cs.get("days_left"))
+    try:
+        ds = disk_status(c)
+        add("start state: /cwdemo nearly full", ds["used_pct"] >= 90, used_pct=ds["used_pct"])
+    except OSError as e:
+        add("start state: /cwdemo nearly full", False, error=str(e))
+    extra = [r["fqdn"] for r in dns_load() if r["fqdn"] not in c["dns_baseline"]]
+    add("start state: no demo DNS records", not extra, records=extra)
+    add("start state: no firewall rules", not load_json(FW_STATE, {}), rules=list(load_json(FW_STATE, {}).keys()))
+    add("start state: no JIT users", not jit_list(), users=[u.get("user") for u in jit_list()])
+    services_ok = all(x["ok"] for x in checks if not x["check"].startswith("start state"))
+    ready = all(x["ok"] for x in checks)
+    return {"status": "green" if ready else ("amber" if services_ok else "red"), "ready_for_demo": ready,
+            "checks": checks, "firewall_use_case_available": bool(c.get("firewall_enabled", True))}
+
+
+def reset(c):
+    removed_dns = [r["fqdn"] for r in dns_load() if r["fqdn"] not in c["dns_baseline"]]
+    dns_save([], c)
+    closed = fw_close_all(c)
+    revoked = [u["user"] for u in jit_list()]
+    for u in revoked:
+        jit_revoke_user(u, c)
+    cert = cert_issue(5, "manual", c)
+    disk = disk_seed(95, c)
+    for f in os.listdir(RUNS_DIR):
+        fp = os.path.join(RUNS_DIR, f)
+        shutil.rmtree(fp) if os.path.isdir(fp) else os.remove(fp)
+    return {"removed_dns": removed_dns, "closed_rules": closed, "revoked_users": revoked,
+            "certificate_days_left": cert.get("days_left"), "disk_used_pct": disk["used_pct"],
+            "health": health(c)}
+
+
+def rollback(run_id, c):
+    jf = os.path.join(RUNS_DIR, run_id + ".jsonl")
+    if not os.path.exists(jf):
+        return {"run_id": run_id, "undone": [], "note": "nothing recorded for this run"}
+    with open(jf) as f:
+        entries = [json.loads(l) for l in f if l.strip()]
+    undone = []
+    for e in reversed(entries):
+        act = e["action"]
+        if act == "dns_add":
+            dns_remove_fqdn(e["fqdn"], c)
+        elif act == "fw_open":
+            fw_close_rule(e["rule"], c)
+        elif act == "jit_grant":
+            jit_revoke_user(e["user"], c)
+        elif act == "cert_issue":
+            cert_restore(e["backup"], c)
+        undone.append(e)
+    os.rename(jf, jf + ".rolledback")
+    return {"run_id": run_id, "undone": undone}
+
+
+# ---------- CLI ----------
+def main():
+    ap = argparse.ArgumentParser(prog="cwdemo")
+    ap.add_argument("--run-id", default="manual", help="Concert Workflows run ID; tags everything this call creates")
+    sub = ap.add_subparsers(dest="area")
+
+    d = sub.add_parser("dns").add_subparsers(dest="op")
+    x = d.add_parser("add"); x.add_argument("--name", required=True); x.add_argument("--env", required=True); x.add_argument("--ip")
+    x = d.add_parser("remove"); x.add_argument("--fqdn", required=True)
+    d.add_parser("list")
+
+    f = sub.add_parser("fw").add_subparsers(dest="op")
+    x = f.add_parser("open"); x.add_argument("--port", type=int, required=True); x.add_argument("--source", required=True)
+    x = f.add_parser("close"); x.add_argument("--port", type=int); x.add_argument("--source"); x.add_argument("--all", action="store_true")
+    x = f.add_parser("check"); x.add_argument("--port", type=int, required=True); x.add_argument("--source", required=True)
+    f.add_parser("list")
+
+    ce = sub.add_parser("cert").add_subparsers(dest="op")
+    ce.add_parser("status")
+    x = ce.add_parser("renew"); x.add_argument("--days", type=int, default=365)
+    x = ce.add_parser("seed-expiring"); x.add_argument("--days", type=int, default=5)
+    ce.add_parser("retire")
+
+    di = sub.add_parser("disk").add_subparsers(dest="op")
+    di.add_parser("status"); di.add_parser("diagnose"); di.add_parser("clean")
+    x = di.add_parser("seed"); x.add_argument("--pct", type=float, default=95)
+
+    j = sub.add_parser("jit").add_subparsers(dest="op")
+    x = j.add_parser("grant"); x.add_argument("--user", required=True); x.add_argument("--minutes", type=int, required=True)
+    x.add_argument("--requested-by", default="")
+    x = j.add_parser("revoke"); x.add_argument("--user"); x.add_argument("--all", action="store_true")
+    j.add_parser("expire"); j.add_parser("list")
+
+    sub.add_parser("health"); sub.add_parser("reset"); sub.add_parser("rollback")
+
+    a = ap.parse_args()
+    if not a.area or (a.area in ("dns", "fw", "cert", "disk", "jit") and not getattr(a, "op", None)):
+        ap.print_help(sys.stderr)
+        emit(False, error="missing command")
+    c = conf()
+    cmd = a.area + ("." + a.op if getattr(a, "op", None) else "")
+    try:
+        check_run_id(a.run_id)
+        with Lock():
+            if cmd == "dns.add":
+                res = dns_add(a, c)
+            elif cmd == "dns.remove":
+                res = {"fqdn": a.fqdn, "removed": dns_remove_fqdn(a.fqdn, c)}
+            elif cmd == "dns.list":
+                res = {"records": dns_load(), "baseline": c["dns_baseline"]}
+            elif cmd == "fw.open":
+                res = fw_open(a, c)
+            elif cmd == "fw.check":
+                res = {"policy_ok": True, "source": fw_validate(a.port, a.source, c)}
+            elif cmd == "fw.close":
+                if a.all:
+                    res = {"closed": fw_close_all(c)}
+                elif a.port and a.source:
+                    rule = fw_rule(a.port, str(ipaddress.ip_network(a.source, strict=False)))
+                    res = {"rule": rule, "closed": fw_close_rule(rule, c)}
+                else:
+                    raise Fail("give --port and --source, or --all")
+            elif cmd == "fw.list":
+                res = {"rules": load_json(FW_STATE, {})}
+            elif cmd == "cert.status":
+                res = cert_status(c)
+            elif cmd == "cert.renew":
+                res = cert_issue(a.days, a.run_id, c)
+            elif cmd == "cert.seed-expiring":
+                res = cert_issue(a.days, "manual", c)
+            elif cmd == "cert.retire":
+                run(["systemctl", "stop", "cwdemo-https.service"])
+                journal(a.run_id, "cert_retire")
+                res = {"retired": True}
+            elif cmd == "disk.status":
+                res = disk_status(c)
+            elif cmd == "disk.diagnose":
+                res = disk_diagnose(c)
+            elif cmd == "disk.clean":
+                res = disk_clean(c)
+            elif cmd == "disk.seed":
+                res = disk_seed(a.pct, c)
+            elif cmd == "jit.grant":
+                res = jit_grant(a, c)
+            elif cmd == "jit.revoke":
+                users = [u["user"] for u in jit_list()] if a.all else [jit_user(a.user or "", c)]
+                res = {"revoked": [u for u in users if jit_revoke_user(u, c)]}
+            elif cmd == "jit.expire":
+                now = time.time()
+                expired = [u["user"] for u in jit_list() if u.get("expires_epoch", 0) <= now]
+                for u in expired:
+                    jit_revoke_user(u, c)
+                res = {"expired": expired, "remaining": [u["user"] for u in jit_list()]}
+            elif cmd == "jit.list":
+                res = {"users": jit_list()}
+            elif cmd == "health":
+                res = health(c)
+            elif cmd == "reset":
+                res = reset(c)
+            elif cmd == "rollback":
+                if a.run_id == "manual":
+                    raise Fail("rollback needs --run-id")
+                res = rollback(a.run_id, c)
+            else:
+                raise Fail("unknown command %s" % cmd)
+    except (Fail, ValueError, OSError) as e:
+        emit(False, command=cmd, run_id=a.run_id, error=str(e))
+    res.update({"command": cmd, "run_id": a.run_id})
+    emit(True, **res)
+
+
+if __name__ == "__main__":
+    main()

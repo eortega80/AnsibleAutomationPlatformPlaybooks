@@ -1,0 +1,331 @@
+# cwdemo bootstrap. This host also runs a dnf patching demo, so the rules are:
+#   * never change the version of an installed package (fingerprint before/after, dry run first)
+#   * never run while dnf/rpm is running
+#   * never touch repos, dnf settings, sshd, the default firewall zone, never start firewalld, never reboot
+#   * everything comes back by itself after the patching demo reboots the host
+
+# ======================= checks (change nothing) =======================
+- name: Check this is RHEL 8 or later
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == "RedHat"
+      - ansible_distribution_major_version | int >= 8
+    fail_msg: "Written for RHEL 8+, found {{ ansible_distribution }} {{ ansible_distribution_version }}."
+
+- name: Stop if a package manager is running (for example the patching demo)
+  ansible.builtin.shell: pgrep -x -l 'dnf|yum|rpm|dnf-automatic|packagekitd' || true
+  register: pkg_busy
+  changed_when: false
+  failed_when: pkg_busy.stdout | length > 0
+
+- name: Measure free space and memory
+  ansible.builtin.shell: |
+    echo "free_mb=$(df -Pm /var/lib | awk 'NR==2{print $4}')"
+    echo "mem_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+  register: capacity
+  changed_when: false
+
+- name: Check there is room for the demo disk and services
+  vars:
+    free_mb: "{{ (capacity.stdout_lines | select('match', '^free_mb=') | first).split('=')[1] | int }}"
+    mem_mb: "{{ (capacity.stdout_lines | select('match', '^mem_mb=') | first).split('=')[1] | int }}"
+  ansible.builtin.assert:
+    that:
+      - (free_mb | int) - (cwdemo_disk_size_mb | int) >= (cwdemo_min_free_mb | int)
+      - (mem_mb | int) >= (cwdemo_min_avail_mem_mb | int)
+    fail_msg: "Not enough room: {{ free_mb }} MB free on /var/lib, {{ mem_mb }} MB memory available."
+    success_msg: "{{ free_mb }} MB free on /var/lib, {{ mem_mb }} MB memory available."
+
+- name: Check whether dnsmasq is already installed
+  ansible.builtin.command: rpm -q dnsmasq
+  register: dnsmasq_rpm
+  changed_when: false
+  failed_when: false
+
+- name: Dry-run the dnsmasq install to see exactly what dnf would do
+  ansible.builtin.command: dnf install --assumeno --setopt=install_weak_deps=False dnsmasq
+  register: dnf_dryrun
+  changed_when: false
+  failed_when: false
+  when: dnsmasq_rpm.rc != 0
+
+- name: Stop if installing dnsmasq would change any installed package
+  ansible.builtin.fail:
+    msg: |
+      Installing dnsmasq would change installed packages, which could alter the patching demo. Nothing was changed.
+      {{ dnf_dryrun.stdout }}
+  when:
+    - dnsmasq_rpm.rc != 0
+    - dnf_dryrun.stdout is search('Upgrading|Downgrading|Removing|Reinstalling|Obsoleting')
+
+- name: Check firewalld (it is never started by this role)
+  ansible.builtin.command: systemctl is-active firewalld
+  register: firewalld_state
+  changed_when: false
+  failed_when: false
+
+- name: Decide whether the firewall use case is available
+  ansible.builtin.set_fact:
+    cwdemo_firewall_enabled: "{{ firewalld_state.stdout == 'active' and (cwdemo_fw_sources | length > 0) }}"
+
+- name: Preflight report
+  ansible.builtin.debug:
+    msg:
+      - "host: {{ inventory_hostname }} ({{ ansible_default_ipv4.address }}), {{ ansible_distribution }} {{ ansible_distribution_version }}"
+      - "capacity: {{ capacity.stdout_lines | join(', ') }}"
+      - "dnsmasq: {{ 'already installed' if dnsmasq_rpm.rc == 0 else 'would be installed; dnf dry run lists: ' ~ (dnf_dryrun.stdout_lines | select('search', '^ [a-z]') | list | join('; ')) }}"
+      - "firewalld: {{ firewalld_state.stdout }} -> firewall use case {{ 'available' if cwdemo_firewall_enabled | bool else 'NOT available (firewalld not running or no sources set); nothing will be started' }}"
+      - "mode: {{ 'PREFLIGHT ONLY - nothing changed' if cwdemo_preflight_only | bool else 'install' }}"
+
+- name: End here in preflight mode
+  ansible.builtin.meta: end_host
+  when: cwdemo_preflight_only | bool
+
+# ======================= install =======================
+- name: Create the state directory
+  ansible.builtin.file:
+    path: /var/lib/cwdemo
+    state: directory
+    mode: "0700"
+
+- name: Fingerprint installed packages before
+  ansible.builtin.shell: rpm -qa --qf '%{NAME}.%{ARCH} %{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' | sort > /var/lib/cwdemo/rpm-before.txt
+  changed_when: false
+
+- name: Install dnsmasq (only this package and any new dependencies)
+  ansible.builtin.command: dnf install -y --setopt=install_weak_deps=False dnsmasq
+  when: dnsmasq_rpm.rc != 0
+
+- name: Remember that this role installed dnsmasq (uninstall removes it again)
+  ansible.builtin.copy:
+    dest: /var/lib/cwdemo-installed-dnsmasq
+    content: "installed by cwdemo\n"
+    mode: "0644"
+  when: dnsmasq_rpm.rc != 0
+
+- name: Fingerprint installed packages after
+  ansible.builtin.shell: rpm -qa --qf '%{NAME}.%{ARCH} %{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' | sort > /var/lib/cwdemo/rpm-after.txt
+  changed_when: false
+
+- name: Compare - every package present before must be unchanged
+  ansible.builtin.command: comm -23 /var/lib/cwdemo/rpm-before.txt /var/lib/cwdemo/rpm-after.txt
+  register: rpm_changed
+  changed_when: false
+  failed_when: rpm_changed.stdout | length > 0
+
+- name: Packages added (new only)
+  ansible.builtin.command: comm -13 /var/lib/cwdemo/rpm-before.txt /var/lib/cwdemo/rpm-after.txt
+  register: rpm_added
+  changed_when: false
+
+- name: Create the service account that runs the demo services
+  ansible.builtin.user:
+    name: cwdemo-svc
+    system: true
+    shell: /sbin/nologin
+    create_home: false
+
+- name: Create directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /opt/cwdemo/bin, mode: "0755" }
+    - { path: /etc/cwdemo, mode: "0755" }
+    - { path: /etc/cwdemo/dns, mode: "0755" }
+    - { path: /etc/cwdemo/tls, mode: "0750", group: cwdemo-svc }
+
+- name: Write the tool configuration
+  ansible.builtin.copy:
+    dest: /etc/cwdemo/cwdemo.json
+    mode: "0644"
+    content: "{{ cfg | to_nice_json }}\n"
+  vars:
+    cfg:
+      dns_zone: "{{ cwdemo_dns_zone }}"
+      dns_listen: "{{ cwdemo_dns_listen }}"
+      dns_pool: "{{ cwdemo_dns_pool }}"
+      dns_baseline: "{{ {'ns1.' ~ cwdemo_dns_zone: cwdemo_dns_listen, cwdemo_https_cn: cwdemo_dns_listen} }}"
+      environments: [dev, test, prod]
+      firewall_enabled: "{{ cwdemo_firewall_enabled | bool }}"
+      fw_zone: "{{ cwdemo_fw_zone }}"
+      listener_ports: "{{ cwdemo_listener_ports }}"
+      https_port: "{{ cwdemo_https_port }}"
+      https_cn: "{{ cwdemo_https_cn }}"
+      disk_mount: "{{ cwdemo_disk_mount }}"
+      jit_prefix: "{{ cwdemo_jit_prefix }}"
+      jit_max_minutes: "{{ cwdemo_jit_max_minutes }}"
+
+- name: Install the tool, the HTTPS service and the listeners
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/opt/cwdemo/bin/{{ item }}"
+    mode: "0755"
+  loop: [cwdemo, cwdemo-https, cwdemo-listeners]
+
+- name: Point the scripts at this host's Python
+  ansible.builtin.lineinfile:
+    path: "/opt/cwdemo/bin/{{ item }}"
+    regexp: '^#!'
+    line: "#!{{ ansible_python.executable }}"
+    firstmatch: true
+  loop: [cwdemo, cwdemo-https, cwdemo-listeners]
+
+- name: Create the DNS hosts file if missing (the tool owns its content)
+  ansible.builtin.copy:
+    dest: /etc/cwdemo/dns/demo.lab.hosts
+    content: "# cwdemo zone {{ cwdemo_dns_zone }}\n"
+    force: false
+    mode: "0644"
+
+- name: dnsmasq configuration (separate from any system dnsmasq; demo.lab only)
+  ansible.builtin.copy:
+    dest: /etc/cwdemo/dnsmasq.conf
+    mode: "0644"
+    content: |
+      port=53
+      bind-interfaces
+      listen-address={{ cwdemo_dns_listen }}
+      user=dnsmasq
+      group=dnsmasq
+      no-resolv
+      no-hosts
+      addn-hosts=/etc/cwdemo/dns/demo.lab.hosts
+      local=/{{ cwdemo_dns_zone }}/
+      domain={{ cwdemo_dns_zone }}
+
+- name: Work out the mount unit name
+  ansible.builtin.command: systemd-escape -p --suffix=mount {{ cwdemo_disk_mount }}
+  register: mount_unit
+  changed_when: false
+
+- name: Install systemd units (all start at boot, so a patching reboot brings them back)
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    content: "{{ item.content }}"
+    mode: "0644"
+  loop:
+    - name: cwdemo-dns.service
+      content: |
+        [Unit]
+        Description=cwdemo DNS for {{ cwdemo_dns_zone }} (dnsmasq)
+        After=network-online.target
+        Wants=network-online.target
+        [Service]
+        ExecStart=/usr/sbin/dnsmasq -k --conf-file=/etc/cwdemo/dnsmasq.conf
+        ExecReload=/bin/kill -HUP $MAINPID
+        Restart=on-failure
+        [Install]
+        WantedBy=multi-user.target
+    - name: cwdemo-https.service
+      content: |
+        [Unit]
+        Description=cwdemo HTTPS service (certificate use cases)
+        After=network-online.target
+        [Service]
+        User=cwdemo-svc
+        ExecStart=/opt/cwdemo/bin/cwdemo-https
+        Restart=on-failure
+        [Install]
+        WantedBy=multi-user.target
+    - name: cwdemo-listeners.service
+      content: |
+        [Unit]
+        Description=cwdemo listeners {{ cwdemo_listener_ports[0] }}-{{ cwdemo_listener_ports[1] }} (firewall use case)
+        After=network-online.target
+        [Service]
+        User=cwdemo-svc
+        ExecStart=/opt/cwdemo/bin/cwdemo-listeners
+        Restart=on-failure
+        [Install]
+        WantedBy=multi-user.target
+    - name: "{{ mount_unit.stdout }}"
+      content: |
+        [Unit]
+        Description=cwdemo demo filesystem (a 256 MB file, never the real disks)
+        [Mount]
+        What=/var/lib/cwdemo-disk.img
+        Where={{ cwdemo_disk_mount }}
+        Type=ext4
+        Options=loop
+        [Install]
+        WantedBy=multi-user.target
+
+- name: Create the demo filesystem image
+  ansible.builtin.shell: |
+    set -e
+    truncate -s {{ cwdemo_disk_size_mb }}M /var/lib/cwdemo-disk.img
+    mkfs.ext4 -q -F /var/lib/cwdemo-disk.img
+  args:
+    creates: /var/lib/cwdemo-disk.img
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Mount the demo filesystem
+  ansible.builtin.systemd:
+    name: "{{ mount_unit.stdout }}"
+    state: started
+    enabled: true
+
+- name: Scratch directory on the demo filesystem
+  ansible.builtin.file:
+    path: "{{ cwdemo_disk_mount }}/tmp"
+    state: directory
+    mode: "0755"
+
+- name: Start DNS and the listeners
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop: [cwdemo-dns.service, cwdemo-listeners.service]
+
+- name: Enable the HTTPS service (the first reset issues its certificate and starts it)
+  ansible.builtin.systemd:
+    name: cwdemo-https.service
+    enabled: true
+
+# ---- firewall: only when firewalld is already running; never the default zone ----
+- name: List firewalld zones
+  ansible.builtin.command: firewall-cmd --permanent --get-zones
+  register: zones
+  changed_when: false
+  when: cwdemo_firewall_enabled | bool
+
+- name: Create the cwdemo zone
+  ansible.builtin.command: firewall-cmd --permanent --new-zone={{ cwdemo_fw_zone }}
+  when: cwdemo_firewall_enabled | bool and cwdemo_fw_zone not in zones.stdout.split()
+
+- name: Bind the sources and open the baseline services in the cwdemo zone (ssh stays allowed)
+  ansible.builtin.command: "firewall-cmd --permanent --zone={{ cwdemo_fw_zone }} {{ item }}"
+  register: fw_add
+  changed_when: "'ALREADY_ENABLED' not in fw_add.stderr"
+  loop: "{{ (cwdemo_fw_sources | map('regex_replace', '^(.*)$', '--add-source=\\1') | list)
+            + ['--add-service=ssh', '--add-service=dns', '--add-port=' ~ cwdemo_https_port ~ '/tcp'] }}"
+  when: cwdemo_firewall_enabled | bool
+
+- name: Apply the permanent firewalld configuration
+  ansible.builtin.command: firewall-cmd --reload
+  when: cwdemo_firewall_enabled | bool
+
+# ======================= starting state and report =======================
+- name: Put every demo object in its starting state
+  ansible.builtin.command: /opt/cwdemo/bin/cwdemo reset
+  register: reset_out
+
+- name: Health check
+  ansible.builtin.command: /opt/cwdemo/bin/cwdemo health
+  register: health_out
+  changed_when: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "packages added: {{ rpm_added.stdout_lines | default([]) }}"
+      - "packages changed: none (checked)"
+      - "health: {{ health_out.stdout | from_json }}"

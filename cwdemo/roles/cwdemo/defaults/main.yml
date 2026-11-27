@@ -1,0 +1,29 @@
+# Defaults for the cwdemo role. Lab-specific values (IPs, subnets) are set as variables on the AAP
+# inventory "cwdemo-inventory", not in Git: this repository is public.
+
+# --- safety switches ---
+cwdemo_preflight_only: false        # true = run every check and report, change nothing
+cwdemo_min_free_mb: 1024            # free space required on /var/lib after the 256 MB demo disk
+cwdemo_min_avail_mem_mb: 300        # available memory required
+
+# --- DNS: dnsmasq answers for demo.lab only, on this address ---
+cwdemo_dns_listen: "{{ ansible_default_ipv4.address }}"
+cwdemo_dns_zone: demo.lab
+cwdemo_dns_pool: 10.99.0.0/24       # fake addresses for the DNS use case; never routed
+
+# --- firewalld: a dedicated zone for traffic from these sources (set in AAP, e.g. the cluster subnet) ---
+cwdemo_fw_zone: cwdemo
+cwdemo_fw_sources: []
+
+# --- services ---
+cwdemo_listener_ports: [9000, 9010]
+cwdemo_https_port: 8443
+cwdemo_https_cn: rhel-cwdemo.demo.lab
+
+# --- demo filesystem (a file mounted on a loop device; never the real disks) ---
+cwdemo_disk_mount: /cwdemo
+cwdemo_disk_size_mb: 256
+
+# --- just-in-time access ---
+cwdemo_jit_prefix: cwdemo-jit-
+cwdemo_jit_max_minutes: 480
