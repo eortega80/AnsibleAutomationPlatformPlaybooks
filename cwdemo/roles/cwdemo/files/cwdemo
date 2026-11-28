@@ -332,21 +332,34 @@ def fw_close_all(c):
 
 
 # ---------- certificate for the HTTPS service ----------
+def _gmt_epoch(value):
+    # openssl prints dates in GMT ("Dec  4 10:00:00 2026 GMT"): timegm, not mktime (server local time zone)
+    return int(calendar.timegm(time.strptime(value.replace("  ", " "), "%b %d %H:%M:%S %Y GMT")))
+
+
 def cert_status(c):
     crt = os.path.join(TLS_DIR, "server.crt")
     if not os.path.exists(crt):
         return {"present": False}
+    details = {}
     if NOOP:
         meta = load_json(crt + ".meta", {})
         not_after = meta.get("not_after", 0)
     else:
-        out = run(["openssl", "x509", "-noout", "-enddate", "-in", crt]).strip()
-        # notAfter=Dec  4 10:00:00 2026 GMT
-        # openssl prints the expiry in GMT: convert with timegm (mktime would apply the server's local time zone)
-        not_after = int(calendar.timegm(time.strptime(out.split("=", 1)[1].replace("  ", " "), "%b %d %H:%M:%S %Y GMT")))
+        out = run(["openssl", "x509", "-noout", "-serial", "-subject", "-issuer", "-startdate", "-enddate",
+                   "-nameopt", "RFC2253", "-in", crt])
+        f = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        not_after = _gmt_epoch(f["notAfter"].strip())
+        serial_hex = f.get("serial", "").strip()
+        details = {"serial_hex": serial_hex, "serial_number": str(int(serial_hex, 16)) if serial_hex else "",
+                   "subject": f.get("subject", "").strip(), "issuer": f.get("issuer", "").strip(),
+                   "not_before_epoch": _gmt_epoch(f["notBefore"].strip()) if "notBefore" in f else 0,
+                   "dns_names": c["https_cn"]}
     days = round((not_after - time.time()) / 86400.0, 1)
-    return {"present": True, "cn": c["https_cn"], "not_after_epoch": not_after, "days_left": days,
-            "expiring": days <= 30, "service_active": service_active("cwdemo-https.service")}
+    res = {"present": True, "cn": c["https_cn"], "not_after_epoch": not_after, "days_left": days,
+           "expiring": days <= 30, "service_active": service_active("cwdemo-https.service")}
+    res.update(details)
+    return res
 
 
 def cert_issue(days, run_id, c):
